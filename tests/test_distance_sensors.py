@@ -9,7 +9,11 @@ from homeassistant.const import UnitOfLength
 from homeassistant.core import HomeAssistant
 
 from custom_components.ovms_hass.coordinator import OVMSDataCoordinator
-from custom_components.ovms_hass.entities import OdometerSensor, TripMeterSensor
+from custom_components.ovms_hass.entities import (
+    OdometerSensor,
+    RangeSensor,
+    TripMeterSensor,
+)
 
 
 def _coordinator(hass: HomeAssistant, status: dict, location: dict | None = None):
@@ -44,6 +48,24 @@ async def test_distance_unit_follows_vehicle_units(
     coord = _coordinator(hass, {"odometer": 100, "tripmeter": 100, "units": "M"})
 
     assert sensor_cls(coord, "APA123").native_unit_of_measurement == UnitOfLength.MILES
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_unit"),
+    [
+        ({"estimatedrange": 38, "units": "M"}, UnitOfLength.MILES),
+        ({"estimatedrange": 61, "units": "K"}, UnitOfLength.KILOMETERS),
+        ({"estimatedrange": 61}, UnitOfLength.KILOMETERS),
+    ],
+)
+async def test_estimated_range_uses_reported_distance_units(
+    hass: HomeAssistant, status: dict, expected_unit: UnitOfLength
+) -> None:
+    """OVMS reports estimated range in whole miles or kilometers."""
+    sensor = RangeSensor(_coordinator(hass, status), "APA123")
+
+    assert sensor.native_value == status["estimatedrange"]
+    assert sensor.native_unit_of_measurement == expected_unit
 
 
 @pytest.mark.parametrize("raw", [None, "", "x"])

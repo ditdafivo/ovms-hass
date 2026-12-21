@@ -331,7 +331,7 @@ class RangeSensor(OVMSEntity, SensorEntity):
     """Sensor for estimated driving range."""
 
     _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfLength.KILOMETERS
+    _attr_device_class = SensorDeviceClass.DISTANCE
 
     def __init__(self, coordinator: Any, vehicle_id: str) -> None:
         """Initialize range sensor."""
@@ -341,6 +341,11 @@ class RangeSensor(OVMSEntity, SensorEntity):
             icon="mdi:map-marker-distance",
         )
         super().__init__(coordinator, config, vehicle_id)
+
+    @property
+    def native_unit_of_measurement(self) -> str:
+        """Return the distance unit OVMS used for the estimate."""
+        return _distance_unit(self.coordinator)
 
     @property
     def native_value(self) -> int | None:
