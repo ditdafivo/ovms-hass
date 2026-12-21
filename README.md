@@ -1,7 +1,7 @@
 # OVMS Home Assistant Integration
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-[![GitHub Release](https://img.shields.io/github/release/majorfrog/ovms-hass.svg)](https://github.com/majorfrog/ovms-hass/releases)
+[![GitHub Release](https://img.shields.io/github/release/ditdafivo/ovms-hass.svg)](https://github.com/ditdafivo/ovms-hass/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 A complete Home Assistant integration for [OVMS](https://www.openvehicles.com) (Open Vehicles Monitoring System) written in Python.
@@ -136,14 +136,14 @@ Seven advanced services for vehicle control:
 2. Click on "Integrations"
 3. Click the three dots menu in the top right
 4. Select "Custom repositories"
-5. Add `https://github.com/majorfrog/ovms-hass` with category "Integration"
+5. Add `https://github.com/ditdafivo/ovms-hass` with category "Integration"
 6. Click "Add"
 7. Search for "OVMS" and install it
 8. Restart Home Assistant
 
 ### Manual Installation
 
-1. Download the latest release from [GitHub Releases](https://github.com/majorfrog/ovms-hass/releases)
+1. Download the [main branch archive](https://github.com/ditdafivo/ovms-hass/archive/refs/heads/main.zip)
 2. Extract the `ovms_hass` folder to your `custom_components` directory:
    ```
    custom_components/
