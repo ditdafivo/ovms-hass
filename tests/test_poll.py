@@ -81,3 +81,33 @@ async def test_pushed_values_survive_failed_status_fetch(hass: HomeAssistant) ->
     data = await coord._async_update_data()
 
     assert data["status"]["hvac"] is True
+
+
+async def test_leaf_charge_policy_from_vehicle_reply(hass: HomeAssistant) -> None:
+    """Read both metrics from one reply and clear them when telemetry is absent."""
+    api = _api()
+    api.get_status.return_value = VehicleStatus(car_type="NL")
+    coord = OVMSDataCoordinator(hass, api, "LEAF")
+    coord.ovms_client = MagicMock(connected=True, protocol_data={})
+    coord.async_send_command = AsyncMock(
+        return_value={
+            "message": (
+                "xnl.v.c.policy.hold       manual_stop\r"
+                "xnl.v.c.policy.override   double_plug\r"
+            ),
+        }
+    )
+
+    data = await coord._async_update_data()
+    assert data["leaf_charge_policy"] == {"hold": "Manually stopped", "override": "Double plug"}
+    coord.async_send_command.assert_awaited_once_with(
+        "7,metrics list xnl.v.c.policy.", "Leaf charge policy query", refresh=False
+    )
+
+    coord.async_send_command.return_value = {"message": "Unrecognised metric name\r"}
+    assert (await coord._async_update_data())["leaf_charge_policy"] == {}
+
+    coord.async_send_command.reset_mock()
+    api.get_vehicle.return_value = {"v_net_connected": 0}
+    assert (await coord._async_update_data())["leaf_charge_policy"] == {}
+    coord.async_send_command.assert_not_awaited()

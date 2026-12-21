@@ -3,7 +3,7 @@
 import logging
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import OVMSDataCoordinator
@@ -39,6 +39,7 @@ from .entities import (
     InverterEfficiencySensor,
     InverterPowerSensor,
     LastSeenSensor,
+    LeafChargePolicySensor,
     LatitudeSensor,
     LongitudeSensor,
     ModemModeSensor,
@@ -150,3 +151,31 @@ async def async_setup_entry(
     ]
 
     async_add_entities(entities)
+
+    @callback
+    def async_discover_leaf_charge_policy() -> None:
+        if not coordinator.data.get("leaf_charge_policy"):
+            return
+        remove_discovery_listener()
+        async_add_entities(
+            [
+                LeafChargePolicySensor(
+                    coordinator, "override", "Charge Override", "mdi:ev-plug-type1"
+                ),
+                LeafChargePolicySensor(
+                    coordinator, "hold", "Charge Hold", "mdi:pause-circle-outline"
+                ),
+            ]
+        )
+
+    unsubscribe = coordinator.async_add_listener(async_discover_leaf_charge_policy)
+
+    @callback
+    def remove_discovery_listener() -> None:
+        nonlocal unsubscribe
+        if unsubscribe is not None:
+            unsubscribe()
+            unsubscribe = None
+
+    config_entry.async_on_unload(remove_discovery_listener)
+    async_discover_leaf_charge_policy()

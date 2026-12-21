@@ -478,6 +478,23 @@ class ChargingStateSensor(OVMSEntity, SensorEntity):
         return self.coordinator.data.get("charge", {}).get("chargestate")
 
 
+class LeafChargePolicySensor(OVMSEntity, SensorEntity):
+    """Read-only state of a Nissan Leaf charging policy condition."""
+
+    def __init__(self, coordinator: Any, key: str, name: str, icon: str) -> None:
+        config = EntityConfig(unique_id=f"leaf_charge_{key}", name=name, icon=icon)
+        super().__init__(coordinator, config, coordinator.vehicle_id)
+        self._key = key
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.native_value is not None
+
+    @property
+    def native_value(self) -> str | None:
+        return self.coordinator.data.get("leaf_charge_policy", {}).get(self._key)
+
+
 class TimeToFullSensor(OVMSEntity, SensorEntity):
     """Sensor for estimated time to full charge."""
 

@@ -82,6 +82,9 @@ This integration provides seamless Home Assistant support for OVMS-equipped vehi
 **Charging** (enabled by default):
 
 - Charging State, Power, Current
+- Charge Override and Charge Hold on compatible 2015 Nissan Leaf firmware.
+  These read-only sensors are discovered when the module first reports its
+  charge policy, then updated at the integration's scan interval.
 - Charger Power Input, Charge Type
 - Time to Full, Charge Session Energy (kWh)
 - Charge Limit SOC, Charge Limit Range - disabled

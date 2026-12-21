@@ -58,6 +58,19 @@ COMMAND_REFRESH_DELAY = 5
 HVAC_FOLLOWUP_DELAYS = (15, 60)
 # Command 7 runs a module shell command; its output comes back in the reply
 HVAC_QUERY_COMMAND = "7,metrics get v.e.hvac"
+LEAF_CHARGE_POLICY_QUERY = "7,metrics list xnl.v.c.policy."
+LEAF_CHARGE_POLICY_STATES = {
+    "override": {
+        "inactive": "Inactive",
+        "app_start": "App start",
+        "double_plug": "Double plug",
+    },
+    "hold": {
+        "none": "No hold",
+        "peak_hours": "Peak-hour hold",
+        "manual_stop": "Manually stopped",
+    },
+}
 _HVAC_TRUE = {"yes", "1", "true", "on"}
 _HVAC_FALSE = {"no", "0", "false", "off"}
 
@@ -177,7 +190,28 @@ class OVMSDataCoordinator(DataUpdateCoordinator):
                 if value is not None:
                     self.data["status"][key] = value
 
+        self.data["leaf_charge_policy"] = await self._async_fetch_leaf_charge_policy()
         return self.data
+
+    async def _async_fetch_leaf_charge_policy(self) -> dict[str, str]:
+        """Read both Leaf policy states in one read-only module query."""
+        car_type = self.data["status"].get("car_type")
+        if (
+            car_type != "NL"
+            or not self.ovms_client
+            or not self.ovms_client.connected
+            or not self.data["vehicle"].get("v_net_connected")
+        ):
+            return {}
+
+        try:
+            response = await self.async_send_command(
+                LEAF_CHARGE_POLICY_QUERY, "Leaf charge policy query", refresh=False
+            )
+        except OVMSCommandError:
+            return {}
+
+        return _parse_leaf_charge_policy(response.get("message", ""))
 
     @callback
     def async_handle_protocol_data(self, changed: dict[str, Any]) -> None:
@@ -388,6 +422,20 @@ class OVMSDataCoordinator(DataUpdateCoordinator):
 
         _LOGGER.error("Coordinator: %s could not be sent after retry", label)
         raise OVMSCommandError(f"{vid}: {label} could not be sent")
+
+
+def _parse_leaf_charge_policy(message: str) -> dict[str, str]:
+    """Parse metric values from a Protocol v2 shell reply, whose lines end in CR."""
+    values = {}
+    for line in message.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        metric, value = parts
+        for key, states in LEAF_CHARGE_POLICY_STATES.items():
+            if metric == f"xnl.v.c.policy.{key}" and value in states:
+                values[key] = states[value]
+    return values
 
 
 def _parse_hvac_reply(message: str) -> bool | None:
