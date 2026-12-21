@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -14,6 +15,7 @@ from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.ovms_hass.api import (
+    OVMSAPIError,
     OVMSApiClient,
     OVMSAuthenticationError,
     OVMSConnectionError,
@@ -135,6 +137,66 @@ async def test_login_401_is_authentication_error() -> None:
 
     with pytest.raises(OVMSAuthenticationError):
         await client.login()
+
+
+@pytest.mark.parametrize("expired_status", [401, 404])
+async def test_parallel_requests_refresh_expired_session_once(expired_status: int) -> None:
+    """Concurrent requests retry with one shared replacement session."""
+    client = OVMSApiClient("ovms.example", "user", "pw")
+    client.session = MagicMock()
+    client.session_id = "expired"
+    request = client.session.request
+    request.side_effect = lambda *args, cookies, **kwargs: _response(
+        expired_status if cookies["ovmsapisession"] == "expired" else 200
+    )
+    expired_requests_sent = asyncio.Event()
+
+    async def login() -> None:
+        await expired_requests_sent.wait()
+        client.session_id = "fresh"
+
+    async def second_request() -> dict:
+        expired_requests_sent.set()
+        return await client._request("GET", "/api/charge/APA123")
+
+    with patch.object(client, "login", AsyncMock(side_effect=login)) as refresh:
+        await asyncio.gather(
+            client._request("GET", "/api/status/APA123"), second_request()
+        )
+
+    refresh.assert_awaited_once()
+    cookies = [call.kwargs["cookies"]["ovmsapisession"] for call in request.call_args_list]
+    assert cookies == ["expired", "expired", "fresh", "fresh"]
+
+
+async def test_request_401_propagates_rejected_login() -> None:
+    """A rejected fresh login still triggers Home Assistant reauth."""
+    client = OVMSApiClient("ovms.example", "user", "pw")
+    client.session = MagicMock()
+    client.session_id = "expired"
+    client.session.request.return_value = _response(401)
+
+    with pytest.raises(OVMSAuthenticationError, match="Invalid username or password"):
+        await client._request("GET", "/api/status/APA123")
+
+    assert client.session.request.call_count == 2
+
+
+async def test_request_401_after_successful_login_does_not_retry_again() -> None:
+    """A rejected data request after login is a REST error, not a login failure."""
+    client = OVMSApiClient("ovms.example", "user", "pw")
+    client.session = MagicMock()
+    client.session_id = "expired"
+    client.session.request.return_value = _response(401)
+
+    with (
+        patch.object(client, "login", AsyncMock()) as refresh,
+        pytest.raises(OVMSAPIError, match="API request unauthorized"),
+    ):
+        await client._request("GET", "/api/status/APA123")
+
+    refresh.assert_awaited_once()
+    assert client.session.request.call_count == 2
 
 
 async def test_connect_closes_session_when_login_fails() -> None:

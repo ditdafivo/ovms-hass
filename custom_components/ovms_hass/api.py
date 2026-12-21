@@ -12,6 +12,7 @@ The OVMS Server provides REST API access to:
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, fields
 import json
 import logging
@@ -361,6 +362,7 @@ class OVMSApiClient:
         self.base_url = f"{self.protocol}://{self.host}:{self.port}"
         self.session: aiohttp.ClientSession | None = None
         self.session_id: str | None = None
+        self._session_refresh_lock = asyncio.Lock()
 
     async def __aenter__(self) -> Self:
         """Async context manager entry."""
@@ -439,9 +441,8 @@ class OVMSApiClient:
             raise OVMSConnectionError("Not connected to OVMS server")
 
         url = f"{self.base_url}{endpoint}"
-        cookies = {}
-        if self.session_id:
-            cookies["ovmsapisession"] = self.session_id
+        session_id = self.session_id
+        cookies = {"ovmsapisession": session_id} if session_id else {}
 
         _LOGGER.debug(
             "Making %s request to %s (session: %s)",
@@ -462,42 +463,44 @@ class OVMSApiClient:
 
                 _LOGGER.debug("Response status: %d", response.status)
 
-                # OVMS server returns 404 when session cookie is expired/invalid
-                # Try to re-authenticate and retry the request once
+                # Servers can reject an expired cookie with 401 or 404.
                 if (
-                    response.status == 404
-                    and retry_on_auth_failure
-                    and endpoint != "/api/cookie"
+                    response.status not in (401, 404)
+                    or not retry_on_auth_failure
+                    or endpoint == "/api/cookie"
                 ):
-                    _LOGGER.debug(
-                        "Got 404, session may have expired. Re-authenticating"
-                    )
-                    await self.login()
-                    return await self._request(
-                        method, endpoint, json_data, params, retry_on_auth_failure=False
-                    )
+                    if response.status == 401:
+                        raise OVMSAPIError("API request unauthorized")
+                    if response.status == 403:
+                        raise OVMSAPIError("Forbidden access")
+                    if response.status == 404:
+                        raise OVMSAPIError("Endpoint not found")
+                    if response.status == 502:
+                        raise OVMSAPIError("Bad gateway (paranoid vehicle?)")
+                    if response.status >= 400:
+                        raise OVMSAPIError(f"HTTP {response.status}: {text}")
 
-                if response.status == 401:
-                    raise OVMSAuthenticationError("Authentication failed")
-                if response.status == 403:
-                    raise OVMSAPIError("Forbidden access")
-                if response.status == 404:
-                    raise OVMSAPIError("Endpoint not found")
-                if response.status == 502:
-                    raise OVMSAPIError("Bad gateway (paranoid vehicle?)")
-                if response.status >= 400:
-                    raise OVMSAPIError(f"HTTP {response.status}: {text}")
-
-                # Try to parse JSON, fallback to text
-                try:
-                    return json.loads(text)
-                except json.JSONDecodeError:
-                    return {"text": text}
+                    try:
+                        return json.loads(text)
+                    except json.JSONDecodeError:
+                        return {"text": text}
 
         except TimeoutError as e:
             raise OVMSConnectionError(f"Request timeout: {e}") from e
         except aiohttp.ClientError as e:
             raise OVMSConnectionError(f"Connection error: {e}") from e
+
+        # Parallel polls that used the same expired cookie share its replacement.
+        async with self._session_refresh_lock:
+            if self.session_id == session_id:
+                _LOGGER.debug(
+                    "Refreshing the OVMS REST session after HTTP %d", response.status
+                )
+                await self.login()
+
+        return await self._request(
+            method, endpoint, json_data, params, retry_on_auth_failure=False
+        )
 
     async def login(self) -> None:
         """Authenticate and create a session cookie.
