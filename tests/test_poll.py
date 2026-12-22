@@ -14,6 +14,7 @@ from custom_components.ovms_hass.api import (
     OVMSApiClient,
     OVMSConnectionError,
     TPMSData,
+    VehicleInfo,
     VehicleStatus,
 )
 from custom_components.ovms_hass.coordinator import OVMSDataCoordinator
@@ -27,7 +28,7 @@ def _api(soc: int = 80, connected: int = 1) -> MagicMock:
     api.get_charge = AsyncMock(return_value=ChargeStatus(chargelimit=90))
     api.get_location = AsyncMock(return_value=LocationData(latitude=59.0))
     api.get_tpms = AsyncMock(return_value=TPMSData(fl_pressure=250.0))
-    api.get_vehicle = AsyncMock(return_value={"v_net_connected": connected})
+    api.list_vehicles = AsyncMock(return_value=[VehicleInfo("APA123", connected, 0, 0)])
     return api
 
 
@@ -53,16 +54,37 @@ async def test_failed_connection_fetch_keeps_previous_state(
     coord = OVMSDataCoordinator(hass, api, "APA123")
     await coord._async_update_data()
 
-    api.get_vehicle.side_effect = DOWN
+    api.list_vehicles.side_effect = DOWN
     data = await coord._async_update_data()
 
     assert data["vehicle"]["v_net_connected"] == 1
 
 
+async def test_connection_poll_uses_vehicle_list_without_attaching_an_app(
+    hass: HomeAssistant,
+) -> None:
+    api = _api()
+    api.list_vehicles.return_value = [
+        VehicleInfo("OTHER", 0, 0, 0),
+        VehicleInfo("APA123", 1, 2, 3),
+    ]
+    coord = OVMSDataCoordinator(hass, api, "apa123")
+
+    data = await coord._async_update_data()
+
+    assert data["vehicle"] == {
+        "v_net_connected": 1,
+        "v_apps_connected": 2,
+        "v_btcs_connected": 3,
+    }
+    api.list_vehicles.assert_awaited_once()
+    api.get_vehicle.assert_not_called()
+
+
 async def test_all_fetches_failing_raises_update_failed(hass: HomeAssistant) -> None:
     """With nothing fetched, entities should go unavailable, not keep old data."""
     api = _api()
-    for method in ("get_status", "get_charge", "get_location", "get_tpms", "get_vehicle"):
+    for method in ("get_status", "get_charge", "get_location", "get_tpms", "list_vehicles"):
         getattr(api, method).side_effect = DOWN
     coord = OVMSDataCoordinator(hass, api, "APA123")
 
@@ -87,6 +109,7 @@ async def test_leaf_charge_policy_from_vehicle_reply(hass: HomeAssistant) -> Non
     """Read both metrics from one reply and clear them when telemetry is absent."""
     api = _api()
     api.get_status.return_value = VehicleStatus(car_type="NL")
+    api.list_vehicles.return_value = [VehicleInfo("LEAF", 1, 1, 0)]
     coord = OVMSDataCoordinator(hass, api, "LEAF")
     coord.ovms_client = MagicMock(connected=True, protocol_data={})
     coord.async_send_command = AsyncMock(
@@ -108,6 +131,6 @@ async def test_leaf_charge_policy_from_vehicle_reply(hass: HomeAssistant) -> Non
     assert (await coord._async_update_data())["leaf_charge_policy"] == {}
 
     coord.async_send_command.reset_mock()
-    api.get_vehicle.return_value = {"v_net_connected": 0}
+    api.list_vehicles.return_value = [VehicleInfo("LEAF", 0, 1, 0)]
     assert (await coord._async_update_data())["leaf_charge_policy"] == {}
     coord.async_send_command.assert_not_awaited()

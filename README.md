@@ -301,9 +301,11 @@ data:
 
 #### GPS streaming
 
-Feature 8 is the GPS streaming interval in seconds while driving (`0` turns
-streaming off). Streaming sends a position update that often and uses mobile
-data. Earlier versions had a "GPS Streaming Interval" number entity, but it
+Feature 8 sets the GPS streaming interval while the vehicle is on and a v2
+app is connected (`0` turns streaming off). Home Assistant uses these packets
+to update location, speed, heading, trip distance, and driving power and energy.
+The integration still polls the REST API on its regular scan interval.
+Streaming uses mobile data. Earlier versions had a "GPS Streaming Interval" number entity, but it
 could never show the current value and was removed.
 
 - **Set it** with `set_feature` as above, or with the module's shell

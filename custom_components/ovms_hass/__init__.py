@@ -304,6 +304,7 @@ async def _async_connect_protocol(
     """
     coordinator.ovms_client = protocol_client
     protocol_client.on_protocol_data = coordinator.async_handle_protocol_data
+    protocol_client.on_location_data = coordinator.async_handle_location_data
     try:
         _LOGGER.debug(
             "Connecting Protocol v2 client for vehicle %s", coordinator.vehicle_id

@@ -40,6 +40,7 @@ from homeassistant.const import (
 )
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util.unit_conversion import SpeedConverter
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -413,9 +414,21 @@ class SpeedSensor(OVMSEntity, SensorEntity):
         super().__init__(coordinator, config, vehicle_id)
 
     @property
-    def native_value(self) -> int | None:
+    def native_value(self) -> float | None:
         """Return current speed."""
-        return self.coordinator.data.get("status", {}).get("speed")
+        status = self.coordinator.data.get("status", {})
+        if status.get("caron") in (False, "0"):
+            return 0
+        speed = self.coordinator.data.get("location", {}).get("speed")
+        units = status.get("units")
+        if status.get("caron") and speed is not None:
+            if units == "M":
+                return SpeedConverter.convert(
+                    speed, UnitOfSpeed.MILES_PER_HOUR, UnitOfSpeed.KILOMETERS_PER_HOUR
+                )
+            if units == "K":
+                return speed
+        return status.get("speed")
 
 
 class ChargingPowerSensor(OVMSEntity, SensorEntity):

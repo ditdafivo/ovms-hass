@@ -16,8 +16,9 @@ import asyncio
 from dataclasses import dataclass, fields
 import json
 import logging
+from math import isfinite
 import re
-from typing import Any, Self, TypeVar, get_args
+from typing import Any, Self, TypeVar, get_args, get_type_hints
 
 import aiohttp
 from homeassistant.util.ssl import get_default_context
@@ -60,17 +61,24 @@ def _convert_value(value: Any, target_type: type) -> Any:
     return value
 
 
-def _from_dict_with_type_conversion(cls: type[T], data: dict) -> T:
+def _from_dict_with_type_conversion(
+    cls: type[T], data: dict, *, resolve_types: bool = False
+) -> T:
     """Create dataclass instance from dict with proper type conversion.
 
     Args:
         cls: Dataclass type to create
         data: Dictionary with data from API
+        resolve_types: Resolve postponed annotations for typed consumers.
 
     Returns:
         Instance of the dataclass with properly typed fields
     """
-    supported_fields = {field.name: field.type for field in fields(cls)}  # type: ignore[arg-type]
+    supported_fields = (
+        get_type_hints(cls)
+        if resolve_types
+        else {field.name: field.type for field in fields(cls)}  # type: ignore[arg-type]
+    )
     filtered_data = {}
 
     for key, value in data.items():
@@ -88,7 +96,7 @@ def _from_dict_with_type_conversion(cls: type[T], data: dict) -> T:
             if actual_type:
                 try:
                     filtered_data[key] = _convert_value(value, actual_type)
-                except (ValueError, TypeError) as e:
+                except (ValueError, TypeError, OverflowError) as e:
                     _LOGGER.debug(
                         "Failed to convert %s=%s to %s: %s", key, value, actual_type, e
                     )
@@ -270,14 +278,14 @@ class LocationData:
     altitude: int | None = None
     gpslock: bool | None = None
     stalegps: bool | None = None
-    speed: int | None = None
+    speed: float | None = None
     tripmeter: float | None = None
     drivemode: str | None = None
-    power: int | None = None
+    power: float | None = None
     energyused: float | None = None
     energyrecd: float | None = None
-    invpower: int | None = None
-    invefficiency: int | None = None
+    invpower: float | None = None
+    invefficiency: float | None = None
 
     @classmethod
     def from_dict(cls, data: dict) -> LocationData:
@@ -289,7 +297,25 @@ class LocationData:
         Returns:
             LocationData instance with properly typed fields
         """
-        return _from_dict_with_type_conversion(cls, data)
+        # The server exposes the raw L packet flag as stalegps. On the wire,
+        # 1 means fresh and 0 means stale.
+        values = dict(data)
+        for key, true_value in (("gpslock", 1), ("stalegps", 0)):
+            flag = values.get(key)
+            values[key] = (
+                flag in (true_value, str(true_value))
+                if flag in (0, 1, "0", "1")
+                else None
+            )
+        location = _from_dict_with_type_conversion(cls, values, resolve_types=True)
+        for key, value in vars(location).items():
+            if isinstance(value, float) and not isfinite(value):
+                setattr(location, key, None)
+        if location.latitude is not None and not -90 <= location.latitude <= 90:
+            location.latitude = None
+        if location.longitude is not None and not -180 <= location.longitude <= 180:
+            location.longitude = None
+        return location
 
 
 @dataclass

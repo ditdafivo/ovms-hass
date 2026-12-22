@@ -58,7 +58,7 @@ async def test_poll_with_rejected_credentials_raises_auth_failed(
 ) -> None:
     """A password changed on the server while HA runs triggers reauth."""
     api = _api()
-    for method in ("get_status", "get_charge", "get_location", "get_tpms", "get_vehicle"):
+    for method in ("get_status", "get_charge", "get_location", "get_tpms", "list_vehicles"):
         getattr(api, method).side_effect = OVMSAuthenticationError("401")
     coord = OVMSDataCoordinator(hass, api, "APA123")
 
@@ -71,7 +71,7 @@ async def test_poll_with_mixed_failures_is_update_failed(hass: HomeAssistant) ->
     api = _api()
     for method in ("get_status", "get_charge", "get_location", "get_tpms"):
         getattr(api, method).side_effect = OVMSConnectionError("down")
-    api.get_vehicle.side_effect = OVMSAuthenticationError("401")
+    api.list_vehicles.side_effect = OVMSAuthenticationError("401")
     coord = OVMSDataCoordinator(hass, api, "APA123")
 
     with pytest.raises(UpdateFailed):

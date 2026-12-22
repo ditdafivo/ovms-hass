@@ -13,6 +13,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.ovms_hass import _async_connect_protocol
+from custom_components.ovms_hass.api import VehicleInfo
 from custom_components.ovms_hass.coordinator import (
     OVMSCommandError,
     OVMSDataCoordinator,
@@ -33,7 +34,7 @@ async def coordinator(hass: HomeAssistant) -> OVMSDataCoordinator:
     api = MagicMock()
     for name in ("get_status", "get_charge", "get_location", "get_tpms"):
         setattr(api, name, AsyncMock(return_value=SimpleNamespace(hvac=None)))
-    api.get_vehicle = AsyncMock(return_value={})
+    api.list_vehicles = AsyncMock(return_value=[VehicleInfo("APA123", 1, 0, 0)])
     coord = OVMSDataCoordinator(hass, api, "APA123")
     client = OVMSProtocolClient("h", "u", "p", "APA123")
     client.connect = AsyncMock()

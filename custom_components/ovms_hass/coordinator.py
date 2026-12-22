@@ -28,6 +28,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
+    LocationData,
     OVMSApiClient,
     OVMSAPIError,
     OVMSAuthenticationError,
@@ -73,6 +74,24 @@ LEAF_CHARGE_POLICY_STATES = {
 }
 _HVAC_TRUE = {"yes", "1", "true", "on"}
 _HVAC_FALSE = {"no", "0", "false", "off"}
+
+# L packet fields also exposed by the REST location endpoint, in wire order.
+_LOCATION_FIELDS = (
+    "latitude",
+    "longitude",
+    "direction",
+    "altitude",
+    "gpslock",
+    "stalegps",
+    "speed",
+    "tripmeter",
+    "drivemode",
+    "power",
+    "energyused",
+    "energyrecd",
+    "invpower",
+    "invefficiency",
+)
 
 # Protocol v2 command result codes (0 = success)
 COMMAND_RESULT_REASONS = {1: "failed", 2: "not supported", 3: "not implemented"}
@@ -123,6 +142,9 @@ class OVMSDataCoordinator(DataUpdateCoordinator):
         # Refreshes started after commands; a slow one can still be running
         # when the next fires, and unload must cancel both.
         self._command_refresh_tasks: set[asyncio.Task] = set()
+        self._ignition_updates = 0
+        self._location_revision = 0
+        self._location_field_revisions: dict[str, int] = {}
         self.data: dict[str, Any] = {
             "vehicle_id": vehicle_id,
             "vehicle_name": vehicle_id,
@@ -146,6 +168,8 @@ class OVMSDataCoordinator(DataUpdateCoordinator):
             UpdateFailed: If every REST fetch fails
         """
         vid = self.vehicle_id
+        location_revision_at_start = self._location_revision
+        ignition_updates_at_start = self._ignition_updates
         fetches = {
             "status": self.api_client.get_status(vid),
             "charge": self.api_client.get_charge(vid),
@@ -180,7 +204,20 @@ class OVMSDataCoordinator(DataUpdateCoordinator):
                     result,
                 )
                 continue
-            self.data[name] = result if isinstance(result, dict) else result.__dict__
+            values = result if isinstance(result, dict) else vars(result)
+            if name == "location" and self._location_revision != location_revision_at_start:
+                # A packet received during the poll may be newer than the REST snapshot.
+                values = {
+                    **values,
+                    **{
+                        key: self.data[name][key]
+                        for key, revision in self._location_field_revisions.items()
+                        if revision > location_revision_at_start
+                    },
+                }
+            if name == "status" and self._ignition_updates != ignition_updates_at_start:
+                values = {**values, "caron": self.data[name]["caron"]}
+            self.data[name] = values
 
         # Merge data from Protocol v2 messages (F, D, etc.)
         # These fill in fields not available via the REST API
@@ -218,14 +255,34 @@ class OVMSDataCoordinator(DataUpdateCoordinator):
         """Merge pushed Protocol v2 values into the data and update entities now.
 
         Uses async_update_listeners, not async_set_updated_data: the latter
-        reschedules the next poll, so frequent D/F messages would keep
+        reschedules the next poll, so frequent pushes would keep
         postponing the REST refresh.
         """
         status = self.data.setdefault("status", {})
-        for key, value in changed.items():
-            if value is not None:
-                status[key] = value
-        self.async_update_listeners()
+        if "caron" in changed:
+            self._ignition_updates += 1
+        updates = {
+            key: value
+            for key, value in changed.items()
+            if value is not None and status.get(key) != value
+        }
+        if updates:
+            status.update(updates)
+            self.async_update_listeners()
+
+    @callback
+    def async_handle_location_data(self, values: dict[str, Any]) -> None:
+        """Apply a location packet without rescheduling the REST poll."""
+        previous = self.data["location"]
+        location = {**previous, **values}
+        # A duplicate still arrived after any poll already in flight.
+        self._location_revision += 1
+        self._location_field_revisions.update(
+            dict.fromkeys(values, self._location_revision)
+        )
+        self.data["location"] = location
+        if location != previous:
+            self.async_update_listeners()
 
     async def async_query_hvac(self) -> bool | None:
         """Read v.e.hvac from the module and push it to the HVAC state.
@@ -333,13 +390,17 @@ class OVMSDataCoordinator(DataUpdateCoordinator):
                 then keeps the previous values instead of showing the car as
                 disconnected.
         """
-        # The /api/vehicle/<VEHICLEID> endpoint returns connection info
-        response = await self.api_client.get_vehicle(self.vehicle_id)
-        return {
-            "v_net_connected": response.get("v_net_connected", 0),
-            "v_apps_connected": response.get("v_apps_connected", 0),
-            "v_btcs_connected": response.get("v_btcs_connected", 0),
-        }
+        # /api/vehicle/<id> registers another app peer. A new peer forces
+        # the module to send a full snapshot, including while parked.
+        vehicle_id = self.vehicle_id.casefold()
+        for vehicle in await self.api_client.list_vehicles():
+            if vehicle.id.casefold() == vehicle_id:
+                return {
+                    "v_net_connected": vehicle.v_net_connected,
+                    "v_apps_connected": vehicle.v_apps_connected,
+                    "v_btcs_connected": vehicle.v_btcs_connected,
+                }
+        raise OVMSAPIError(f"{self.vehicle_id}: vehicle missing from OVMS server list")
 
     async def async_send_command(
         self, command: str, label: str | None = None, *, refresh: bool = True
@@ -565,6 +626,7 @@ class OVMSProtocolClient:
         self.protocol_data: dict[str, Any] = {}
         # Called with the changed keys whenever protocol_data changes
         self.on_protocol_data: Callable[[dict[str, Any]], None] | None = None
+        self.on_location_data: Callable[[dict[str, Any]], None] | None = None
 
     async def connect(self) -> None:
         """Connect and authenticate within CONNECT_TIMEOUT seconds.
@@ -879,12 +941,11 @@ class OVMSProtocolClient:
                     elif msg_type == "D":
                         # Environment/doors - parse for HVAC, etc.
                         self._parse_environment_message(payload)
+                    elif msg_type == "L":
+                        self._parse_location_message(payload)
                     elif msg_type == "a":
                         _LOGGER.debug("Background reader: Ping ack")
-                    elif msg_type in ("S", "T", "L"):
-                        # High-frequency messages (status, timestamp,
-                        # location) — processed silently to keep RC4
-                        # cipher in sync without spamming the log.
+                    elif msg_type in ("S", "T"):
                         pass
                     elif msg_type == "P":
                         _LOGGER.debug("Background reader: Push notification: %s", payload)
@@ -1082,7 +1143,9 @@ class OVMSProtocolClient:
             _LOGGER.debug("Parsed firmware data: %s", data)
             self.update_protocol_data(data)
 
-    def update_protocol_data(self, data: dict[str, Any]) -> None:
+    def update_protocol_data(
+        self, data: dict[str, Any], *, car_on: bool | None = None
+    ) -> None:
         """Merge parsed values and notify the callback about the ones that changed.
 
         Runs inside the reader loop, so a failing callback is logged here and
@@ -1094,6 +1157,9 @@ class OVMSProtocolClient:
             if key not in self.protocol_data or self.protocol_data[key] != value
         }
         self.protocol_data.update(data)
+        if car_on is not None:
+            # REST can also refresh ignition if the protocol connection lags.
+            changed["caron"] = car_on
         if not changed or self.on_protocol_data is None:
             return
         try:
@@ -1102,10 +1168,10 @@ class OVMSProtocolClient:
             _LOGGER.exception("Error handling pushed OVMS data %s", changed)
 
     def _parse_environment_message(self, payload: str) -> None:
-        """Parse environment/doors message (Protocol v2 type D).
+        """Parse ignition and HVAC from the environment packet (type D).
 
         OVMS v3 D message CSV format (relevant fields):
-          0: doors1 byte
+          0: doors1 byte, bit 7 = vehicle on
           ...
           17: doors5 byte - bit 7 (0x80) = HVAC active
 
@@ -1113,16 +1179,38 @@ class OVMSProtocolClient:
             payload: CSV payload after the 'D' type character
         """
         parts = payload.split(",")
-
-        # doors5 is at index 17
+        car_on = None
+        data = {}
+        if parts[0]:
+            try:
+                doors1 = int(parts[0])
+            except ValueError:
+                pass
+            else:
+                if 0 <= doors1 <= 255:
+                    car_on = bool(doors1 & 0x80)
         if len(parts) > 17 and parts[17]:
             try:
                 doors5 = int(parts[17])
-            except (ValueError, TypeError):
-                return
-            hvac = bool(doors5 & 0x80)
-            _LOGGER.debug("D message: doors5=%s hvac=%s", doors5, hvac)
-            self.update_protocol_data({"hvac": hvac})
+            except ValueError:
+                pass
+            else:
+                data["hvac"] = bool(doors5 & 0x80)
+        self.update_protocol_data(data, car_on=car_on)
+
+    def _parse_location_message(self, payload: str) -> None:
+        """Parse the L packet and publish its valid fields."""
+        fields = dict(zip(_LOCATION_FIELDS, payload.split(",")))
+        location = LocationData.from_dict(fields)
+        values = {key: value for key, value in vars(location).items() if value is not None}
+        if location.latitude is None or location.longitude is None:
+            values.pop("latitude", None)
+            values.pop("longitude", None)
+        if values and self.on_location_data is not None:
+            try:
+                self.on_location_data(values)
+            except Exception:
+                _LOGGER.exception("Error handling pushed OVMS location")
 
     async def _ping_loop(self) -> None:
         """Send periodic ping messages to keep the connection alive.
