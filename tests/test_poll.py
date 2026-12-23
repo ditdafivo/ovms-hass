@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from homeassistant.core import HomeAssistant
@@ -17,7 +17,8 @@ from custom_components.ovms_hass.api import (
     VehicleInfo,
     VehicleStatus,
 )
-from custom_components.ovms_hass.coordinator import OVMSDataCoordinator
+from custom_components.ovms_hass.coordinator import OVMSCommandError, OVMSDataCoordinator
+from custom_components.ovms_hass.entities import CabinTemperatureSensor
 
 DOWN = OVMSConnectionError("down")
 
@@ -123,9 +124,10 @@ async def test_leaf_charge_policy_from_vehicle_reply(hass: HomeAssistant) -> Non
 
     data = await coord._async_update_data()
     assert data["leaf_charge_policy"] == {"hold": "Manually stopped", "override": "Double plug"}
-    coord.async_send_command.assert_awaited_once_with(
-        "7,metrics list xnl.v.c.policy.", "Leaf charge policy query", refresh=False
-    )
+    assert coord.async_send_command.await_args_list == [
+        call("7,metrics list xnl.v.c.policy.", "Leaf charge policy query", refresh=False),
+        call("7,metrics list -s v.e.cabintemp", "Leaf cabin temperature query", refresh=False),
+    ]
 
     coord.async_send_command.return_value = {"message": "Unrecognised metric name\r"}
     assert (await coord._async_update_data())["leaf_charge_policy"] == {}
@@ -134,3 +136,41 @@ async def test_leaf_charge_policy_from_vehicle_reply(hass: HomeAssistant) -> Non
     api.list_vehicles.return_value = [VehicleInfo("LEAF", 0, 1, 0)]
     assert (await coord._async_update_data())["leaf_charge_policy"] == {}
     coord.async_send_command.assert_not_awaited()
+
+
+@pytest.mark.parametrize("unavailable_reply", ["[99S] v.e.cabintemp 17.2222°C", "[---] v.e.cabintemp"])
+async def test_leaf_cabin_temperature_availability(
+    hass: HomeAssistant, unavailable_reply: str
+) -> None:
+    """The module flag hides the cached value until a fresh sample is reported."""
+    api = _api()
+    api.get_status.return_value = VehicleStatus(car_type="NL", temperature_cabin=17.2222)
+    coord = OVMSDataCoordinator(hass, api, "APA123")
+    coord.ovms_client = MagicMock(connected=True, protocol_data={})
+    cabin_reply = "[05-] v.e.cabintemp 17.2222°C"
+
+    async def send_command(command, _label, *, refresh):
+        assert refresh is False
+        if command == "7,metrics list -s v.e.cabintemp":
+            if cabin_reply is None:
+                raise OVMSCommandError("Module query timed out")
+            return {"message": cabin_reply}
+        return {"message": ""}
+
+    coord.async_send_command = AsyncMock(side_effect=send_command)
+    cabin = CabinTemperatureSensor(coord, "APA123")
+    await coord._async_update_data()
+    assert cabin.available
+
+    cabin_reply = unavailable_reply
+    await coord._async_update_data()
+    assert not cabin.available
+
+    cabin_reply = None
+    await coord._async_update_data()
+    assert not cabin.available
+
+    cabin_reply = "[05-] v.e.cabintemp 17.2222°C"
+    await coord._async_update_data()
+    assert cabin.available
+    assert cabin.native_value == 17.2222

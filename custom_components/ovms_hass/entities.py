@@ -241,6 +241,11 @@ class CabinTemperatureSensor(OVMSEntity, SensorEntity):
         super().__init__(coordinator, config, vehicle_id)
 
     @property
+    def available(self) -> bool:
+        """Hide the reading when the vehicle reports it is stale."""
+        return super().available and not self.coordinator.data.get("cabin_temperature_stale")
+
+    @property
     def native_value(self) -> float | None:
         """Return cabin temperature."""
         return self.coordinator.data.get("status", {}).get("temperature_cabin")

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
 import ssl
 from contextlib import suppress
@@ -60,6 +61,7 @@ HVAC_FOLLOWUP_DELAYS = (15, 60)
 # Command 7 runs a module shell command; its output comes back in the reply
 HVAC_QUERY_COMMAND = "7,metrics get v.e.hvac"
 LEAF_CHARGE_POLICY_QUERY = "7,metrics list xnl.v.c.policy."
+LEAF_CABIN_TEMPERATURE_QUERY = "7,metrics list -s v.e.cabintemp"
 LEAF_CHARGE_POLICY_STATES = {
     "override": {
         "inactive": "Inactive",
@@ -228,17 +230,24 @@ class OVMSDataCoordinator(DataUpdateCoordinator):
                     self.data["status"][key] = value
 
         self.data["leaf_charge_policy"] = await self._async_fetch_leaf_charge_policy()
+        cabin_temperature_stale = await self._async_fetch_leaf_cabin_temperature_stale()
+        if cabin_temperature_stale is not None:
+            # A failed query must not make a known stale REST value available again.
+            self.data["cabin_temperature_stale"] = cabin_temperature_stale
         return self.data
+
+    def _can_query_leaf_metrics(self) -> bool:
+        """Return whether this vehicle supports live Leaf metric queries."""
+        return (
+            self.data["status"].get("car_type") == "NL"
+            and self.ovms_client is not None
+            and self.ovms_client.connected
+            and bool(self.data["vehicle"].get("v_net_connected"))
+        )
 
     async def _async_fetch_leaf_charge_policy(self) -> dict[str, str]:
         """Read both Leaf policy states in one read-only module query."""
-        car_type = self.data["status"].get("car_type")
-        if (
-            car_type != "NL"
-            or not self.ovms_client
-            or not self.ovms_client.connected
-            or not self.data["vehicle"].get("v_net_connected")
-        ):
+        if not self._can_query_leaf_metrics():
             return {}
 
         try:
@@ -249,6 +258,20 @@ class OVMSDataCoordinator(DataUpdateCoordinator):
             return {}
 
         return _parse_leaf_charge_policy(response.get("message", ""))
+
+    async def _async_fetch_leaf_cabin_temperature_stale(self) -> bool | None:
+        """Check the cabin metric's stale flag independently of the v2 status."""
+        if not self._can_query_leaf_metrics():
+            return None
+
+        try:
+            response = await self.async_send_command(
+                LEAF_CABIN_TEMPERATURE_QUERY, "Leaf cabin temperature query", refresh=False
+            )
+        except OVMSCommandError:
+            return None
+
+        return _parse_cabin_temperature_stale(response.get("message", ""))
 
     @callback
     def async_handle_protocol_data(self, changed: dict[str, Any]) -> None:
@@ -497,6 +520,19 @@ def _parse_leaf_charge_policy(message: str) -> dict[str, str]:
             if metric == f"xnl.v.c.policy.{key}" and value in states:
                 values[key] = states[value]
     return values
+
+
+def _parse_cabin_temperature_stale(message: str) -> bool | None:
+    """Read the flag from a line such as '[99S] v.e.cabintemp 17.2222°C'."""
+    for line in message.splitlines():
+        parts = line.split(maxsplit=2)
+        if len(parts) < 2 or parts[1] != "v.e.cabintemp":
+            continue
+        if parts[0] == "[---]":
+            return True  # The module has no value for the metric.
+        if len(parts) == 3 and (flag := re.fullmatch(r"\[\d{2}([S-])\]", parts[0])):
+            return flag[1] == "S"
+    return None
 
 
 def _parse_hvac_reply(message: str) -> bool | None:
